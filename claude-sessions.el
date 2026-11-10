@@ -31,7 +31,8 @@
 ;;
 ;; Key bindings:
 ;;   C-c c n  new NAMED session in its own frame  (the default way to start)
-;;   C-c c r  reopen a registered session by name (the default way to restart)
+;;   C-c c r  reopen a registered session by name (the default way to restart);
+;;            raises its existing frame if the session is already open
 ;;   C-c c R  claude --continue (most recent; rarely useful with many sessions)
 ;;   C-c c c  new unnamed session in the current window
 ;;   C-c e    (in a claude-* buffer) open the compose buffer
@@ -95,7 +96,11 @@ Starts Claude with a pre-minted session id and records NAME in
 
 ;;;###autoload
 (defun my/claude-resume-named ()
-  "Reopen a registered Claude session by name in a fresh frame."
+  "Reopen a registered Claude session by name.
+If the session's buffer is still running, raise the frame already showing
+it (or show it in a new frame if none does) instead of starting a duplicate.
+If the buffer exists but its process has exited, it is replaced by a fresh
+`claude --resume' in the frame that showed it."
   (interactive)
   (let* ((rows (when (file-exists-p claude-session-registry)
                  (with-temp-buffer
@@ -105,11 +110,26 @@ Starts Claude with a pre-minted session id and records NAME in
                         rows))
          (name (completing-read "Resume Claude session: " alist nil t))
          (row (cdr (assoc name alist)))
-         (default-directory (or (nth 2 row) default-directory))
-         (frame (make-frame))
-         (vterm-shell (format "claude --resume %s" (nth 1 row))))
-    (select-frame-set-input-focus frame)
-    (vterm (format "claude-%s" name))))
+         (buf-name (format "claude-%s" name))
+         (buf (get-buffer buf-name))
+         (win (and buf (get-buffer-window buf t)))  ; t = search all frames
+         (live (and buf (process-live-p (get-buffer-process buf)))))
+    (cond
+     ;; Still running: just bring it to the front.
+     (live
+      (if win
+          (progn (select-frame-set-input-focus (window-frame win))
+                 (select-window win))
+        (select-frame-set-input-focus (make-frame))
+        (switch-to-buffer buf)))
+     (t
+      (let ((frame (if win (window-frame win) (make-frame)))
+            (default-directory (or (nth 2 row) default-directory))
+            (vterm-shell (format "claude --resume %s" (nth 1 row))))
+        (select-frame-set-input-focus frame)
+        (when win (select-window win))
+        (when buf (let ((kill-buffer-query-functions nil)) (kill-buffer buf)))
+        (vterm buf-name))))))
 
 ;;;; Compose buffer
 
