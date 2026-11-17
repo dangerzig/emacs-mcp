@@ -30,6 +30,8 @@
 
 (require 'json)
 (require 'seq)
+(require 'cl-lib)
+(require 'subr-x)
 
 (defvar emacs-mcp-port 9377
   "TCP port for the Emacs MCP bridge server.")
@@ -46,13 +48,28 @@ During a process filter the selected window may be a minibuffer;
 `minibuffer-selected-window' gives the real editing window."
   (or (minibuffer-selected-window) (selected-window)))
 
+(defun emacs-mcp--no-prompt (prompt &rest _)
+  "Refuse a yes/no PROMPT raised while handling an MCP request.
+Requests run inside a process filter.  A real prompt there parks Emacs in a
+recursive edit that the user may never see while the client times out, and
+every later request nests one level deeper (seen 2026-11-15).  Signal instead,
+so the client gets the question as an error message."
+  (error "Emacs wanted to ask: %s" (string-trim prompt)))
+
 (defun emacs-mcp--handle-request (request)
-  "Handle a single JSON REQUEST and return a response alist."
+  "Handle a single JSON REQUEST and return a response alist.
+Yes/no prompts are turned into errors, see `emacs-mcp--no-prompt'."
   (let* ((method (gethash "method" request))
          (params (gethash "params" request))
-         (id (gethash "id" request)))
+         (id (gethash "id" request))
+         ;; Common prompt sources, defused up front.
+         (large-file-warning-threshold nil)
+         (enable-local-variables :safe)
+         (revert-without-query '("")))
     (condition-case err
-        (let ((result
+        (cl-letf (((symbol-function 'yes-or-no-p) #'emacs-mcp--no-prompt)
+                  ((symbol-function 'y-or-n-p) #'emacs-mcp--no-prompt))
+         (let ((result
                (pcase method
                  ("eval"
                   `((value . ,(format "%S"
@@ -77,9 +94,16 @@ During a process filter the selected window may be a minibuffer;
                                             (not (string-prefix-p " " (buffer-name b))))
                                           (buffer-list)))))))
                  ("open_file"
-                  (let ((path (gethash "path" params))
-                        (line (gethash "line" params)))
-                    (find-file-other-frame path)
+                  (let* ((path (expand-file-name (gethash "path" params)))
+                         (line (gethash "line" params))
+                         (existing (find-buffer-visiting path)))
+                    ;; Reuse a buffer already visiting the file rather than
+                    ;; re-running `find-file-noselect' on it: auto-revert keeps
+                    ;; an unmodified buffer current, and unsaved edits are left
+                    ;; alone instead of being asked about.
+                    (if existing
+                        (switch-to-buffer-other-frame existing)
+                      (find-file-other-frame path))
                     (when line (goto-char (point-min)) (forward-line (1- line)))
                     `((opened . ,path))))
                  ("insert_scratch"
@@ -114,9 +138,18 @@ During a process filter the selected window may be a minibuffer;
                       `((selection . :null)))))
                  (_
                   `((error . ,(format "Unknown method: %s" method)))))))
-          `((id . ,id) (result . ,result)))
+          `((id . ,id) (result . ,result))))
       (error
        `((id . ,id) (error . ((message . ,(error-message-string err)))))))))
+
+(defun emacs-mcp--reply (proc text)
+  "Send TEXT to PROC, quietly dropping it if the client has already hung up.
+A client that timed out waiting for a slow request closes its socket; replying to it
+would otherwise raise \"connection broken by remote peer\" in the minibuffer."
+  (when (process-live-p proc)
+    (condition-case nil
+        (process-send-string proc (concat text "\n"))
+      (error nil))))
 
 (defun emacs-mcp--process-filter (proc input)
   "Accumulate INPUT from PROC until a complete newline-delimited JSON message arrives."
@@ -131,12 +164,12 @@ During a process filter the selected window may be a minibuffer;
               (let* ((request (json-parse-string line))
                      (response (emacs-mcp--handle-request request))
                      (json-out (json-serialize response)))
-                (process-send-string proc (concat json-out "\n")))
+                (emacs-mcp--reply proc json-out))
             (error
              (let ((err-response (json-serialize
                                   `((id . nil)
                                     (error . ((message . ,(error-message-string err))))))))
-               (process-send-string proc (concat err-response "\n"))))))))
+               (emacs-mcp--reply proc err-response)))))))
     (puthash proc existing emacs-mcp--partial-input)))
 
 (defun emacs-mcp--sentinel (proc event)
