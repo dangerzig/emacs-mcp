@@ -30,7 +30,9 @@
 ;; to the session as a bracketed paste.
 ;;
 ;; Key bindings:
-;;   C-c c n  new NAMED session in its own frame  (the default way to start)
+;;   C-c c n  new NAMED session in its own frame  (the default way to start);
+;;            warns if that name is already running or registered and offers
+;;            to switch to / resume it instead of starting a duplicate
 ;;   C-c c r  reopen a registered session by name (the default way to restart);
 ;;            raises its existing frame if the session is already open
 ;;   C-c c R  claude --continue (most recent; rarely useful with many sessions)
@@ -73,55 +75,102 @@
   (let ((vterm-shell "claude --continue"))
     (vterm)))
 
+;;;; Registry helpers
+
+(defun my/claude--registry-rows ()
+  "Return registry rows, newest first, each as (NAME ID DIR TIMESTAMP)."
+  (when (file-exists-p claude-session-registry)
+    (with-temp-buffer
+      (insert-file-contents claude-session-registry)
+      (mapcar (lambda (l) (split-string l "\t"))
+              (nreverse (split-string (buffer-string) "\n" t))))))
+
+(defun my/claude--raise-buffer (buf)
+  "Bring BUF to the front: raise the frame showing it, or show it in a new frame."
+  (let ((win (get-buffer-window buf t)))   ; t = search all frames
+    (if win
+        (progn (select-frame-set-input-focus (window-frame win))
+               (select-window win))
+      (select-frame-set-input-focus (make-frame))
+      (switch-to-buffer buf))))
+
+(defun my/claude--check-duplicate-name (name)
+  "Warn if a Claude session called NAME already exists.
+Returns `new' to go ahead and start a fresh session, or nil if the user
+chose instead to switch to the running session, resume the registered one,
+or cancel (those actions are performed here).  A duplicate name would
+otherwise register a second session under the same name, so that
+`my/claude-resume-named' can only ever find the newer one."
+  (let* ((buf (get-buffer (format "claude-%s" name)))
+         (live (and buf (process-live-p (get-buffer-process buf))))
+         (row (assoc name (my/claude--registry-rows))))
+    (cond
+     ((not (or live row)) 'new)
+     (t
+      (let ((choice
+             (car (read-multiple-choice
+                   (if live
+                       (format "Claude session \"%s\" is ALREADY RUNNING." name)
+                     (format "A Claude session named \"%s\" already exists (started %s)."
+                             name (or (nth 3 row) "earlier")))
+                   (append
+                    (if live
+                        '((?s "switch to it" "Raise the running session instead of starting a duplicate"))
+                      '((?r "resume it" "Reopen the existing session with claude --resume")))
+                    '((?n "new anyway" "Start a second session under the same name (not recommended)")
+                      (?q "cancel" "Do nothing")))))))
+        (pcase choice
+          (?s (my/claude--raise-buffer buf) nil)
+          (?r (my/claude-resume-named name) nil)
+          (?n 'new)
+          (_ (message "Cancelled; no new Claude session started.") nil)))))))
+
 ;;;###autoload
 (defun my/claude-new-frame (name)
   "Open a fresh, named Claude Code session in a new frame.
 Starts Claude with a pre-minted session id and records NAME in
-`claude-session-registry' so the session can be reopened by name later."
+`claude-session-registry' so the session can be reopened by name later.
+If a session called NAME is already running or registered, warn first and
+offer to switch to or resume it instead (see `my/claude--check-duplicate-name')."
   (interactive (list (read-string "Claude session name: ")))
-  (let* ((id (downcase (string-trim (shell-command-to-string "uuidgen"))))
-         (label (if (string-empty-p name) id name))
-         (buf-name (format "claude-%s" label))
-         ;; Always start new sessions in HOME, not the current buffer's dir,
-         ;; so the session's project/cwd is predictable (see git log for why).
-         (default-directory (expand-file-name "~/"))
-         (dir default-directory)
-         (frame (make-frame))
-         (vterm-shell (format "claude --session-id %s" id)))
-    (append-to-file
-     (format "%s\t%s\t%s\t%s\n" label id dir (format-time-string "%Y-%m-%d %H:%M"))
-     nil claude-session-registry)
-    (select-frame-set-input-focus frame)
-    (vterm buf-name)))
+  (when (or (string-empty-p name)
+            (eq (my/claude--check-duplicate-name name) 'new))
+    (let* ((id (downcase (string-trim (shell-command-to-string "uuidgen"))))
+           (label (if (string-empty-p name) id name))
+           (buf-name (format "claude-%s" label))
+           ;; Always start new sessions in HOME, not the current buffer's dir,
+           ;; so the session's project/cwd is predictable (see git log for why).
+           (default-directory (expand-file-name "~/"))
+           (dir default-directory)
+           (frame (make-frame))
+           (vterm-shell (format "claude --session-id %s" id)))
+      (append-to-file
+       (format "%s\t%s\t%s\t%s\n" label id dir (format-time-string "%Y-%m-%d %H:%M"))
+       nil claude-session-registry)
+      (select-frame-set-input-focus frame)
+      (vterm buf-name))))
 
 ;;;###autoload
-(defun my/claude-resume-named ()
+(defun my/claude-resume-named (&optional name)
   "Reopen a registered Claude session by name.
+With NAME nil (interactive use), prompt with completion over the registry.
 If the session's buffer is still running, raise the frame already showing
 it (or show it in a new frame if none does) instead of starting a duplicate.
 If the buffer exists but its process has exited, it is replaced by a fresh
 `claude --resume' in the frame that showed it."
   (interactive)
-  (let* ((rows (when (file-exists-p claude-session-registry)
-                 (with-temp-buffer
-                   (insert-file-contents claude-session-registry)
-                   (nreverse (split-string (buffer-string) "\n" t)))))  ; newest first
-         (alist (mapcar (lambda (l) (let ((f (split-string l "\t"))) (cons (car f) f)))
-                        rows))
-         (name (completing-read "Resume Claude session: " alist nil t))
+  (let* ((rows (my/claude--registry-rows))
+         (alist (mapcar (lambda (f) (cons (car f) f)) rows))
+         (name (or name (completing-read "Resume Claude session: " alist nil t)))
          (row (cdr (assoc name alist)))
          (buf-name (format "claude-%s" name))
          (buf (get-buffer buf-name))
          (win (and buf (get-buffer-window buf t)))  ; t = search all frames
          (live (and buf (process-live-p (get-buffer-process buf)))))
+    (unless row (user-error "No registered Claude session named %S" name))
     (cond
      ;; Still running: just bring it to the front.
-     (live
-      (if win
-          (progn (select-frame-set-input-focus (window-frame win))
-                 (select-window win))
-        (select-frame-set-input-focus (make-frame))
-        (switch-to-buffer buf)))
+     (live (my/claude--raise-buffer buf))
      (t
       (let ((frame (if win (window-frame win) (make-frame)))
             (default-directory (or (nth 2 row) default-directory))
